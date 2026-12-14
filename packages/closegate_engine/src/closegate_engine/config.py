@@ -27,6 +27,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 #: Kept byte-identical to the repo's ``seed/`` by tests/test_mcp_server_quality.py.
 DEMO_SEED_DIR = Path(__file__).parent / "demo_seed"
 
+# A dollar figure with optional thousands separators and decimals. The lookahead
+# rejects malformed grouping ("$1,00") instead of silently reading a prefix of it.
+_AMOUNT = r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![,.]?\d)"
+
+
+def _to_decimal(amount: str) -> Decimal:
+    return Decimal(amount.replace(",", ""))
+
+
 # --- Spec models ---------------------------------------------------------------
 
 
@@ -66,15 +75,28 @@ class MatchingSpec(BaseModel):
 def _extract_always_human_accounts(constraint_hard_rules: list[str]) -> list[str]:
     """Extract account codes that always require human review.
 
-    Matches the verbatim rule shape:
-      "Matches involving the Treasury - Crypto Custody account (1030) always
-       require human review due to on-chain settlement complexity."
+    Matches the rule shapes:
+      "... account (1030) always require human review ..."
+      "... accounts (1030) and (2040) always require human review ..."
+
+    A review rule that names a four-digit code outside these shapes raises,
+    so that no sensitive account is silently dropped.
     """
     accounts: list[str] = []
-    pattern = re.compile(r"account\s*\((\d+)\)\s*always\s*require\s*human\s*review", re.IGNORECASE)
+    pattern = re.compile(
+        r"accounts?\s*(\(\d+\)(?:\s*(?:,\s*and|,|and)\s*\(\d+\))*)"
+        r"\s*always\s*requires?\s*human\s*review",
+        re.IGNORECASE,
+    )
     for rule in constraint_hard_rules:
-        for match in pattern.finditer(rule):
-            accounts.append(match.group(1))
+        if not re.search(r"always\s*requires?\s*human\s*review", rule, re.IGNORECASE):
+            continue
+        found = [code for m in pattern.finditer(rule) for code in re.findall(r"\d+", m.group(1))]
+        if set(re.findall(r"\((\d{4})\)", rule)) - set(found):
+            raise ValueError(
+                f"matching_spec.json drift: cannot parse every account in rule: {rule!r}"
+            )
+        accounts.extend(found)
     return accounts
 
 
@@ -108,14 +130,14 @@ def _extract_fuzzy_tolerances(strategies: list[MatchingStrategy]) -> tuple[Decim
     fuzzy = next((s for s in strategies if s.name == "fuzzy_match"), None)
     if fuzzy is None:
         raise ValueError("matching_spec.json drift: fuzzy_match strategy missing")
-    dollar = re.search(r"\$\s*(\d+(?:\.\d+)?)", fuzzy.description)
+    dollar = re.search(rf"\$\s*{_AMOUNT}", fuzzy.description)
     pct = re.search(r"(\d+(?:\.\d+)?)\s*%", fuzzy.description)
     if not dollar or not pct:
         raise ValueError(
             f"matching_spec.json drift: cannot parse fuzzy tolerances from "
             f"description: {fuzzy.description!r}"
         )
-    return Decimal(dollar.group(1)), Decimal(pct.group(1)) / Decimal(100)
+    return _to_decimal(dollar.group(1)), Decimal(pct.group(1)) / Decimal(100)
 
 
 def _extract_multi_sum_tolerance(strategies: list[MatchingStrategy]) -> Decimal:
@@ -127,13 +149,13 @@ def _extract_multi_sum_tolerance(strategies: list[MatchingStrategy]) -> Decimal:
     multi = next((s for s in strategies if s.name == "multi_to_one"), None)
     if multi is None:
         raise ValueError("matching_spec.json drift: multi_to_one strategy missing")
-    match = re.search(r"Tolerance on sum:\s*\$\s*(\d+(?:\.\d+)?)", multi.description)
+    match = re.search(rf"Tolerance on sum:\s*\$\s*{_AMOUNT}", multi.description)
     if not match:
         raise ValueError(
             f"matching_spec.json drift: cannot parse multi_to_one sum tolerance from "
             f"description: {multi.description!r}"
         )
-    return Decimal(match.group(1))
+    return _to_decimal(match.group(1))
 
 
 def load_matching_spec(path: Path) -> MatchingSpec:
